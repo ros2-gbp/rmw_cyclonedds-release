@@ -14,9 +14,6 @@
 
 #include <cassert>
 #include <cstring>
-#ifdef __linux__
-#include <fstream>
-#endif
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -932,93 +929,6 @@ static void handle_DCPSParticipant(dds_entity_t reader, void * arg)
   }
 }
 
-static void add_endpoint_to_graph_cache(
-  rmw_context_impl_t * impl, const rmw_gid_t & gid, const rmw_gid_t & ppgid,
-  const char * topic_name, const char * type_name, const dds_qos_t * qos, bool is_reader)
-{
-  rmw_qos_profile_t qos_profile = rmw_qos_profile_unknown;
-  dds_qos_to_rmw_qos(qos, &qos_profile);
-
-  rosidl_type_hash_t type_hash = rosidl_get_zero_initialized_type_hash();
-  rosidl_type_hash_t ser_type_hash = rosidl_get_zero_initialized_type_hash();
-  rosidl_type_hash_t * ser_type_hash_ptr = nullptr;
-  void * userdata;
-  size_t userdata_size;
-  if (dds_qget_userdata(qos, &userdata, &userdata_size)) {
-    RCPPUTILS_SCOPE_EXIT(dds_free(userdata));
-    if (RMW_RET_OK != rmw_dds_common::parse_type_hash_from_user_data(
-        reinterpret_cast<const uint8_t *>(userdata), userdata_size, type_hash))
-    {
-      RCUTILS_LOG_DEBUG_NAMED(
-        "rmw_cyclonedds_cpp",
-        "Failed to parse type hash for topic '%s' with type '%s' from USER_DATA '%*s'.",
-        topic_name, type_name,
-        static_cast<int>(userdata_size), reinterpret_cast<char *>(userdata));
-      type_hash = rosidl_get_zero_initialized_type_hash();
-      // We've handled the error, so clear it out.
-      rmw_reset_error();
-    }
-    if (RMW_RET_OK == rmw_dds_common::parse_sertype_hash_from_user_data(
-        reinterpret_cast<const uint8_t *>(userdata), userdata_size, ser_type_hash))
-    {
-      ser_type_hash_ptr = &ser_type_hash;
-    }
-  }
-
-  impl->common.graph_cache.add_entity(
-    gid,
-    std::string(topic_name),
-    std::string(type_name),
-    type_hash,
-    ppgid,
-    qos_profile,
-    is_reader,
-    ser_type_hash_ptr);
-}
-
-static bool get_topic_string(
-  dds_return_t (* getter)(dds_entity_t, char *, size_t), dds_entity_t topic, std::string & out)
-{
-  std::string buf(128, '\0');
-  dds_return_t n = getter(topic, buf.data(), buf.size());
-  if (n >= 0 && static_cast<size_t>(n) >= buf.size()) {
-    buf.resize(static_cast<size_t>(n) + 1);
-    n = getter(topic, buf.data(), buf.size());
-  }
-  if (n < 0) {
-    return false;
-  }
-  buf.resize(static_cast<size_t>(n));
-  out = std::move(buf);
-  return true;
-}
-
-// Add a local reader/writer to the graph cache synchronously, so it is visible
-// to graph queries as soon as it is created.  The later add from the discovery
-// thread is a no-op.
-static rmw_ret_t add_local_endpoint_to_graph_cache(
-  rmw_context_impl_t * impl, dds_entity_t endpoint, const rmw_gid_t & gid, bool is_reader)
-{
-  const dds_entity_t topic = dds_get_topic(endpoint);
-  std::string topic_name, type_name;
-  if (topic < 0 ||
-    !get_topic_string(dds_get_name, topic, topic_name) ||
-    !get_topic_string(dds_get_type_name, topic, type_name))
-  {
-    RMW_SET_ERROR_MSG("failed to get topic name and type for graph cache");
-    return RMW_RET_ERROR;
-  }
-  dds_qos_t * qos = dds_create_qos();
-  RCPPUTILS_SCOPE_EXIT(dds_delete_qos(qos));
-  if (dds_get_qos(endpoint, qos) < 0) {
-    RMW_SET_ERROR_MSG("failed to get qos for graph cache");
-    return RMW_RET_ERROR;
-  }
-  add_endpoint_to_graph_cache(
-    impl, gid, impl->common.gid, topic_name.c_str(), type_name.c_str(), qos, is_reader);
-  return RMW_RET_OK;
-}
-
 static void handle_builtintopic_endpoint(
   dds_entity_t reader, rmw_context_impl_t * impl,
   bool is_reader)
@@ -1032,10 +942,46 @@ static void handle_builtintopic_endpoint(
     if (si.instance_state != DDS_ALIVE_INSTANCE_STATE) {
       impl->common.graph_cache.remove_entity(gid, is_reader);
     } else if (si.valid_data && strncmp(s->topic_name, "DCPS", 4) != 0) {
+      rmw_qos_profile_t qos_profile = rmw_qos_profile_unknown;
       rmw_gid_t ppgid;
+      dds_qos_to_rmw_qos(s->qos, &qos_profile);
       convert_guid_to_gid(s->participant_key, ppgid);
-      add_endpoint_to_graph_cache(
-        impl, gid, ppgid, s->topic_name, s->type_name, s->qos, is_reader);
+
+      rosidl_type_hash_t type_hash = rosidl_get_zero_initialized_type_hash();
+      rosidl_type_hash_t ser_type_hash = rosidl_get_zero_initialized_type_hash();
+      rosidl_type_hash_t * ser_type_hash_ptr = nullptr;
+      void * userdata;
+      size_t userdata_size;
+      if (dds_qget_userdata(s->qos, &userdata, &userdata_size)) {
+        RCPPUTILS_SCOPE_EXIT(dds_free(userdata));
+        if (RMW_RET_OK != rmw_dds_common::parse_type_hash_from_user_data(
+            reinterpret_cast<const uint8_t *>(userdata), userdata_size, type_hash))
+        {
+          RCUTILS_LOG_DEBUG_NAMED(
+            "rmw_cyclonedds_cpp",
+            "Failed to parse type hash for topic '%s' with type '%s' from USER_DATA '%*s'.",
+            s->topic_name, s->type_name,
+            static_cast<int>(userdata_size), reinterpret_cast<char *>(userdata));
+          type_hash = rosidl_get_zero_initialized_type_hash();
+          // We've handled the error, so clear it out.
+          rmw_reset_error();
+        }
+        if (RMW_RET_OK == rmw_dds_common::parse_sertype_hash_from_user_data(
+            reinterpret_cast<const uint8_t *>(userdata), userdata_size, ser_type_hash))
+        {
+          ser_type_hash_ptr = &ser_type_hash;
+        }
+      }
+
+      impl->common.graph_cache.add_entity(
+        gid,
+        std::string(s->topic_name),
+        std::string(s->type_name),
+        type_hash,
+        ppgid,
+        qos_profile,
+        is_reader,
+        ser_type_hash_ptr);
     }
     dds_return_loan(reader, &raw, 1);
   }
@@ -1306,7 +1252,8 @@ static bool check_create_domain(dds_domainid_t did, rmw_discovery_options_t * di
     if ((get_env_error = rcutils_get_env("CYCLONEDDS_URI", &config_from_env)) == nullptr) {
       config += std::string(config_from_env);
     } else {
-      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      RCUTILS_LOG_ERROR_NAMED(
+        "rmw_cyclonedds_cpp",
         "rmw_create_node: failed to retrieve CYCLONEDDS_URI environment variable, error %s",
         get_env_error);
       gcdds().domains.erase(did);
@@ -1316,7 +1263,8 @@ static bool check_create_domain(dds_domainid_t did, rmw_discovery_options_t * di
     RCUTILS_LOG_DEBUG_NAMED("rmw_cyclonedds_cpp", "Config XML is %s", config.c_str());
 
     if ((dom.domain_handle = dds_create_domain(did, config.c_str())) < 0) {
-      RMW_SET_ERROR_MSG_WITH_FORMAT_STRING(
+      RCUTILS_LOG_ERROR_NAMED(
+        "rmw_cyclonedds_cpp",
         "rmw_create_node: failed to create domain, error %s", dds_strretcode(dom.domain_handle));
       gcdds().domains.erase(did);
       return false;
@@ -1438,28 +1386,6 @@ rmw_context_impl_s::init(rmw_init_options_t * options, size_t domain_id)
     return RMW_RET_OK;
   }
 
-#ifdef __linux__
-  {
-    // rmem_max is a system-wide setting, so warn only once per process
-    static std::once_flag rmem_max_warn_once;
-    std::call_once(
-      rmem_max_warn_once, []() {
-        std::ifstream rmem_max_file("/proc/sys/net/core/rmem_max");
-        if (rmem_max_file.is_open()) {
-          size_t rmem_max = 0;
-          rmem_max_file >> rmem_max;
-          if (rmem_max < 8388608) {
-            RCUTILS_LOG_WARN_NAMED(
-              "rmw_cyclonedds_cpp",
-              "system rmem_max (%zu) is lower than the recommended minimum of 8388608. "
-              "Increase it: sudo sysctl -w net.core.rmem_max=8388608",
-              rmem_max);
-          }
-        }
-      });
-  }
-#endif
-
   /* Take domains_lock and hold it until after the participant creation succeeded or
     failed: otherwise there is a race with rmw_destroy_node deleting the last participant
     and tearing down the domain for versions of Cyclone that implement the original
@@ -1492,7 +1418,8 @@ rmw_context_impl_s::init(rmw_init_options_t * options, size_t domain_id)
   this->ppant = dds_create_participant(this->domain_id, ppant_qos.get(), nullptr);
   if (this->ppant < 0) {
     this->clean_up();
-    RMW_SET_ERROR_MSG("rmw_create_node: failed to create DDS participant");
+    RCUTILS_LOG_ERROR_NAMED(
+      "rmw_cyclonedds_cpp", "rmw_create_node: failed to create DDS participant");
     return RMW_RET_ERROR;
   }
   get_entity_gid(this->ppant, this->ppant_gid);
@@ -1502,33 +1429,38 @@ rmw_context_impl_s::init(rmw_init_options_t * options, size_t domain_id)
     dds_create_reader(this->ppant, DDS_BUILTIN_TOPIC_DCPSPARTICIPANT, nullptr, nullptr)) < 0)
   {
     this->clean_up();
-    RMW_SET_ERROR_MSG("rmw_create_node: failed to create DCPSParticipant reader");
+    RCUTILS_LOG_ERROR_NAMED(
+      "rmw_cyclonedds_cpp", "rmw_create_node: failed to create DCPSParticipant reader");
     return RMW_RET_ERROR;
   }
   if ((this->rd_subscription =
     dds_create_reader(this->ppant, DDS_BUILTIN_TOPIC_DCPSSUBSCRIPTION, nullptr, nullptr)) < 0)
   {
     this->clean_up();
-    RMW_SET_ERROR_MSG("rmw_create_node: failed to create DCPSSubscription reader");
+    RCUTILS_LOG_ERROR_NAMED(
+      "rmw_cyclonedds_cpp", "rmw_create_node: failed to create DCPSSubscription reader");
     return RMW_RET_ERROR;
   }
   if ((this->rd_publication =
     dds_create_reader(this->ppant, DDS_BUILTIN_TOPIC_DCPSPUBLICATION, nullptr, nullptr)) < 0)
   {
     this->clean_up();
-    RMW_SET_ERROR_MSG("rmw_create_node: failed to create DCPSPublication reader");
+    RCUTILS_LOG_ERROR_NAMED(
+      "rmw_cyclonedds_cpp", "rmw_create_node: failed to create DCPSPublication reader");
     return RMW_RET_ERROR;
   }
   /* Create DDS publisher/subscriber objects that will be used for all DDS writers/readers
     to be created for RMW publishers/subscriptions. */
   if ((this->dds_pub = dds_create_publisher(this->ppant, nullptr, nullptr)) < 0) {
     this->clean_up();
-    RMW_SET_ERROR_MSG("rmw_create_node: failed to create DDS publisher");
+    RCUTILS_LOG_ERROR_NAMED(
+      "rmw_cyclonedds_cpp", "rmw_create_node: failed to create DDS publisher");
     return RMW_RET_ERROR;
   }
   if ((this->dds_sub = dds_create_subscriber(this->ppant, nullptr, nullptr)) < 0) {
     this->clean_up();
-    RMW_SET_ERROR_MSG("rmw_create_node: failed to create DDS subscriber");
+    RCUTILS_LOG_ERROR_NAMED(
+      "rmw_cyclonedds_cpp", "rmw_create_node: failed to create DDS subscriber");
     return RMW_RET_ERROR;
   }
 
@@ -2551,15 +2483,12 @@ static CddsPublisher * create_cdds_publisher(
   RET_NULL_X(qos_policies, return nullptr);
   const rosidl_message_type_support_t * type_support = get_typesupport(type_supports);
   RET_NULL_X(type_support, return nullptr);
-  const std::string type_name = get_message_type_name(type_support);
-  if (type_name.empty()) {
-    return nullptr;
-  }
   CddsPublisher * pub = new CddsPublisher();
   dds_entity_t topic;
   dds_qos_t * qos;
 
   std::string fqtopic_name = make_fqtopic(ROS_TOPIC_PREFIX, topic_name, "", qos_policies);
+  const std::string type_name = get_message_type_name(type_support);
   auto message_type_support = rmw_cyclonedds_cpp::make_message_value_type(type_supports);
   const bool is_self_contained = message_type_support->is_self_contained();
   const size_t sample_size = message_type_support->sizeof_type();
@@ -2756,16 +2685,10 @@ extern "C" rmw_publisher_t * rmw_create_publisher(
   // Update graph
   auto common = &node->context->impl->common;
   const auto cddspub = static_cast<const CddsPublisher *>(pub->data);
-  if (RMW_RET_OK != add_local_endpoint_to_graph_cache(
-      node->context->impl, cddspub->enth, cddspub->gid, false))
-  {
-    return nullptr;
-  }
   if (RMW_RET_OK != common->add_publisher_graph(
       cddspub->gid,
       node->name, node->namespace_))
   {
-    common->graph_cache.remove_entity(cddspub->gid, false);
     return nullptr;
   }
 
@@ -3021,12 +2944,7 @@ extern "C" rmw_ret_t rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * 
     rmw_reset_error();
   }
 
-  // destroy_publisher frees cddspub.
-  const rmw_gid_t gid = cddspub->gid;
   rmw_ret_t inner_ret = destroy_publisher(publisher);
-  // Remove synchronously; a pending discovery sample may briefly re-add it
-  // until the dispose arrives.
-  common->graph_cache.remove_entity(gid, false);
   if (RMW_RET_OK != inner_ret) {
     if (RMW_RET_OK != ret) {
       RMW_SAFE_FWRITE_TO_STDERR(rmw_get_error_string().str);
@@ -3064,15 +2982,12 @@ static CddsSubscription * create_cdds_subscription(
   RET_NULL_X(qos_policies, return nullptr);
   const rosidl_message_type_support_t * type_support = get_typesupport(type_supports);
   RET_NULL_X(type_support, return nullptr);
-  const std::string type_name = get_message_type_name(type_support);
-  if (type_name.empty()) {
-    return nullptr;
-  }
   CddsSubscription * sub = new CddsSubscription();
   dds_entity_t topic;
   dds_qos_t * qos;
 
   std::string fqtopic_name = make_fqtopic(ROS_TOPIC_PREFIX, topic_name, "", qos_policies);
+  const std::string type_name = get_message_type_name(type_support);
   auto message_type_support = rmw_cyclonedds_cpp::make_message_value_type(type_supports);
   bool is_self_contained = message_type_support->is_self_contained();
 
@@ -3275,16 +3190,10 @@ extern "C" rmw_subscription_t * rmw_create_subscription(
   // Update graph
   auto common = &node->context->impl->common;
   const auto cddssub = static_cast<const CddsSubscription *>(sub->data);
-  if (RMW_RET_OK != add_local_endpoint_to_graph_cache(
-      node->context->impl, cddssub->enth, cddssub->gid, true))
-  {
-    return nullptr;
-  }
   if (RMW_RET_OK != common->add_subscriber_graph(
       cddssub->gid,
       node->name, node->namespace_))
   {
-    common->graph_cache.remove_entity(cddssub->gid, true);
     return nullptr;
   }
 
@@ -3401,12 +3310,7 @@ extern "C" rmw_ret_t rmw_destroy_subscription(rmw_node_t * node, rmw_subscriptio
     rmw_reset_error();
   }
 
-  // destroy_subscription frees cddssub.
-  const rmw_gid_t gid = cddssub->gid;
   rmw_ret_t local_ret = destroy_subscription(subscription);
-  // Remove synchronously; a pending discovery sample may briefly re-add it
-  // until the dispose arrives.
-  common->graph_cache.remove_entity(gid, true);
   if (RMW_RET_OK != local_ret) {
     if (RMW_RET_OK != ret) {
       RMW_SAFE_FWRITE_TO_STDERR(error_string.str);
@@ -5033,7 +4937,7 @@ static client_present_t check_for_response_reader(
 
 extern "C" rmw_ret_t rmw_send_response(
   const rmw_service_t * service,
-  rmw_request_id_t * request_header, const void * ros_response)
+  rmw_request_id_t * request_header, void * ros_response)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(service, RMW_RET_INVALID_ARGUMENT);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
@@ -5217,13 +5121,7 @@ static rmw_ret_t rmw_init_cs(
   const rosidl_service_type_support_t * type_support = get_service_typesupport(type_supports);
   RET_NULL(type_support);
   const std::string request_type_name = get_request_type_name(type_support);
-  if (request_type_name.empty()) {
-    return RMW_RET_ERROR;
-  }
   const std::string response_type_name = get_response_type_name(type_support);
-  if (response_type_name.empty()) {
-    return RMW_RET_ERROR;
-  }
 
   auto pub = std::make_unique<CddsPublisher>();
   auto sub = std::make_unique<CddsSubscription>();
